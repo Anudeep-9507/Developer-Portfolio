@@ -7,6 +7,7 @@ import type { SceneId } from "@/field/scenes";
 /** The surface behind the page, and the page's scrolling. Everything still reads and works if neither starts. */
 export function Surface() {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const spare = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -38,22 +39,35 @@ export function Surface() {
       });
     }
 
-    const loadFace = async () => {
-      const image = new Image();
-      image.src = "/face.webp";
-      await image.decode();
-      return image;
+    // Neither the photo nor the font is worth losing the whole surface for, so each has a way to go without.
+    const loadFace = async (): Promise<CanvasImageSource> => {
+      for (const src of ["/face.webp", "/face.webp?again"]) {
+        const image = new Image();
+        const loaded = await new Promise<boolean>((resolve) => {
+          image.onload = () => resolve(true);
+          image.onerror = () => resolve(false);
+          image.src = src;
+        });
+        if (loaded) return image;
+      }
+      return document.createElement("canvas");
     };
 
     const start = async () => {
       const family = getComputedStyle(root).getPropertyValue("--font-hubot").trim() || "sans-serif";
+      let lettered = false;
+      const letters = document.fonts.load(`900 40px ${family}`, "Anudeep").then(
+        () => (lettered = true),
+        () => false,
+      );
       const [{ Field }, face] = await Promise.all([
         import("@/field/engine"),
         loadFace(),
-        document.fonts.load(`900 40px ${family}`, "Anudeep"),
+        Promise.race([letters, new Promise((resolve) => setTimeout(resolve, 3000))]),
       ]);
-      if (stopped || !canvas.current) return;
-      const surface = new Field(canvas.current, { reduced, font: family, face });
+      if (stopped || !canvas.current || !spare.current) return;
+      const surface = new Field(canvas.current, { reduced, font: family, face, spare: spare.current });
+      if (!lettered) letters.then((arrived) => arrived && !stopped && surface.refresh());
       stops.push(() => surface.dispose());
       surface.attach(document);
       await surface.start();
@@ -72,5 +86,10 @@ export function Surface() {
     };
   }, []);
 
-  return <canvas ref={canvas} className="surface" aria-hidden="true" />;
+  return (
+    <>
+      <canvas ref={canvas} className="surface" aria-hidden="true" />
+      <canvas ref={spare} className="surface" aria-hidden="true" hidden />
+    </>
+  );
 }

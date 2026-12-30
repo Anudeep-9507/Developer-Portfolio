@@ -16,9 +16,11 @@ import {
   Vector2,
   Vector3,
   WebGLRenderer,
+  WebGLRenderTarget,
 } from "three";
 import { dress, moodOf, type Mood } from "./moods";
 import { Painter } from "./painter";
+import { Plain } from "./plain";
 import { endDrag, SCENES, type Context, type Scene, type SceneId } from "./scenes";
 import { blockFragment, blockVertex, groundFragment, groundVertex } from "./shaders";
 import { field } from "./store";
@@ -30,8 +32,13 @@ const RAD = Math.PI / 180;
 /** Physics, in blocks and seconds. */
 // Longer steps than this leave a checkerboard of blocks behind every ripple.
 const STEP = 1 / 115;
-/** The most time one frame may move things on. Any more, and a slow frame would make the next one slower. */
+/** The most time one frame may move the blocks on. Any more, and a slow frame would make the next one slower. */
 const LONGEST = 1 / 40;
+/** The camera and the order things arrive in keep closer to the clock, so a slow phone still gets there in time. */
+const LONGEST_WAIT = 1 / 8;
+/** Milliseconds to wait for the shaders, and for a graphics chip that went away to come back. */
+const COMPILE_LIMIT = 2500;
+const RETURN_LIMIT = 1500;
 const SPRING = 92;
 const SPRING_DRAG = 10.5;
 const WAVE_SPEED = 2300;
@@ -57,14 +64,24 @@ type Section = {
 };
 type Pose = { distance: number; yaw: number; pitch: number; x: number; y: number };
 
-export type FieldOptions = { reduced: boolean; font: string; face: CanvasImageSource };
+export type FieldOptions = {
+  reduced: boolean;
+  font: string;
+  face: CanvasImageSource;
+  /** A second canvas, for drawing without WebGL. A canvas can only ever be used one way. */
+  spare: HTMLCanvasElement;
+};
 
 /**
  * One surface of blocks behind the whole page. Each section names a shape; as it reaches the middle of the screen
  * the blocks rebuild into it, inside the space that section leaves for them, and lie flat under its text.
  */
 export class Field {
-  private readonly renderer: WebGLRenderer;
+  /** Null once the surface is drawn without WebGL. */
+  private renderer: WebGLRenderer | null;
+  private plain: Plain | null = null;
+  private losses = 0;
+  private proven = false;
   private readonly three = new ThreeScene();
   private readonly camera = new PerspectiveCamera(FOV, 1, 1, 5000);
   private readonly blocks: ShaderMaterial;
@@ -137,10 +154,12 @@ export class Field {
   private readonly cleanup: (() => void)[] = [];
 
   constructor(
-    private readonly canvas: HTMLCanvasElement,
+    private canvas: HTMLCanvasElement,
     private readonly options: FieldOptions,
   ) {
-    this.renderer = new WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance", alpha: false });
+    // Adding ?draw=plain to the address skips WebGL, to tell whether a phone's trouble comes from its graphics chip.
+    const plainly = new URLSearchParams(window.location.search).get("draw") === "plain";
+    this.renderer = plainly ? null : createRenderer(canvas);
     this.pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
     this.blocks = new ShaderMaterial({
       glslVersion: GLSL3,
@@ -165,6 +184,7 @@ export class Field {
     });
     this.mood = moodOf("name");
     this.wear(this.mood, null);
+    if (!this.renderer) this.drawPlainly();
     this.resize();
     this.listen();
   }
@@ -184,14 +204,138 @@ export class Field {
     });
   }
 
-  /** Compiles the shaders without holding up the page, then begins. */
+  /** Compiles the shaders without holding up the page, checks that they work here, then begins. */
   async start() {
-    this.renderer.debug.checkShaderErrors = process.env.NODE_ENV !== "production";
-    await this.renderer.compileAsync(this.three, this.camera);
-    if (this.disposed) return;
+    if (this.renderer) {
+      this.renderer.debug.checkShaderErrors = process.env.NODE_ENV !== "production";
+      this.renderer.compile(this.three, this.camera);
+      // Some phones never report that a shader is ready, so this doesn't wait for ever.
+      const until = performance.now() + COMPILE_LIMIT;
+      const programs = (this.renderer.info.programs ?? []) as unknown as { isReady(): boolean }[];
+      while (performance.now() < until && !this.disposed && !programs.every((program) => program.isReady())) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      if (this.disposed) return;
+      if (!this.works()) this.drawPlainly();
+    }
     this.last = performance.now();
     this.raf = requestAnimationFrame(this.frame);
   }
+
+  /** Paints everything again, for when something it is drawn from arrives late. */
+  refresh() {
+    this.repaint(null);
+  }
+
+  /**
+   * Draws one tall red block and looks for its front. Some phones accept the shaders and then draw nothing, or read
+   * every height as zero, which would leave the page's shapes lying flat.
+   */
+  private works(): boolean {
+    const { renderer, cols, rows, camera } = this;
+    if (!renderer || renderer.getContext().isContextLost()) return false;
+    const size = 16;
+    const result = new WebGLRenderTarget(size, size);
+    const heights = this.heightTexture.image.data as Float32Array;
+    const tint = this.tintTexture.image.data as Uint8Array;
+    const before = [heights.slice(), tint.slice()] as const;
+    const middle = (rows >> 1) * cols + (cols >> 1);
+    const pixel = new Uint8Array(4);
+    const own = this.blocks.uniforms.uOwn;
+    const ownBefore = own.value;
+    let red = false;
+    try {
+      heights.fill(0);
+      for (const i of [middle, middle - 1, middle - cols, middle - cols - 1]) {
+        heights[i * 2] = 8;
+        tint.set([255, 0, 0, 255], i * 4);
+      }
+      this.heightTexture.needsUpdate = this.tintTexture.needsUpdate = true;
+      own.value = 1;
+      camera.position.set(0, 8, 24);
+      camera.near = 1;
+      camera.far = 100;
+      camera.lookAt(0, 5, 0);
+      camera.updateProjectionMatrix();
+      camera.updateMatrixWorld();
+      renderer.setRenderTarget(result);
+      renderer.render(this.three, camera);
+      renderer.readRenderTargetPixels(result, size / 2, size / 2, 1, 1, pixel);
+      red = pixel[0] > 90 && pixel[1] < 70 && pixel[2] < 70;
+    } catch (error) {
+      console.warn("The 3D surface couldn’t be checked.", error);
+    }
+    renderer.setRenderTarget(null);
+    result.dispose();
+    own.value = ownBefore;
+    heights.set(before[0]);
+    tint.set(before[1]);
+    this.heightTexture.needsUpdate = this.tintTexture.needsUpdate = true;
+    return red;
+  }
+
+  /** Whether the portrait really reached the screen: one row of pixels across it can't all be the same colour. */
+  private portraitShows(): boolean {
+    const gl = this.renderer?.getContext();
+    if (!gl || gl.isContextLost()) return true;
+    const { width, height } = this.canvas;
+    const row = new Uint8Array(width * 4);
+    gl.readPixels(0, Math.round(((this.pose.y + 1) / 2) * height), width, 1, gl.RGBA, gl.UNSIGNED_BYTE, row);
+    let [low, high] = [255, 0];
+    for (let i = 0; i < row.length; i += 4) {
+      low = Math.min(low, row[i]);
+      high = Math.max(high, row[i]);
+    }
+    return high - low > 40;
+  }
+
+  /** Gives up on WebGL and draws the same blocks on the spare canvas. */
+  private drawPlainly() {
+    if (this.plain) return;
+    const { spare } = this.options;
+    this.canvas.hidden = true;
+    spare.hidden = false;
+    spare.toggleAttribute("data-flat", this.canvas.hasAttribute("data-flat"));
+    this.canvas = spare;
+    this.plain = new Plain(spare);
+    this.renderer?.dispose();
+    this.renderer = null;
+    this.pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.pace = { frames: -20, total: 0, before: 0, ratio: 0, fixed: false };
+    if (this.cols > 0) this.resize();
+  }
+
+  private draw() {
+    if (this.renderer) {
+      this.renderer.render(this.three, this.camera);
+      return;
+    }
+    const { shared } = this;
+    this.plain?.render({
+      cols: this.cols,
+      rows: this.rows,
+      heights: this.heightTexture.image.data as Float32Array,
+      tint: this.tintTexture.image.data as Uint8Array,
+      camera: this.camera,
+      paper: shared.uPaper.value,
+      far: shared.uFar.value,
+      crest: shared.uCrest.value,
+      passed: smooth(0, 160, shared.uRingRadius.value),
+      pigments: this.pigments,
+      own: this.blocks.uniforms.uOwn.value,
+    });
+  }
+
+  /** Phones take the graphics chip away from a page to save memory. Usually it comes back, but not always. */
+  private onLost = () => {
+    this.losses++;
+    const loss = this.losses;
+    window.setTimeout(() => {
+      if (this.disposed || !this.renderer || loss !== this.losses) return;
+      if (loss > 2 || !this.works()) this.drawPlainly();
+      this.wake();
+    }, RETURN_LIMIT);
+  };
 
   dispose() {
     this.disposed = true;
@@ -202,7 +346,7 @@ export class Field {
     this.tintTexture?.dispose();
     this.blocks.dispose();
     this.ground.dispose();
-    this.renderer.dispose();
+    this.renderer?.dispose();
   }
 
   /* Setup ------------------------------------------------------------------------------------------------------- */
@@ -226,14 +370,23 @@ export class Field {
     document.documentElement.addEventListener("pointerleave", leave);
     this.cleanup.push(() => document.documentElement.removeEventListener("pointerleave", leave));
     this.cleanup.push(field.subscribe(() => this.onState()));
+    const { canvas } = this;
+    const back = () => this.wake();
+    canvas.addEventListener("webglcontextlost", this.onLost);
+    canvas.addEventListener("webglcontextrestored", back);
+    this.cleanup.push(() => {
+      canvas.removeEventListener("webglcontextlost", this.onLost);
+      canvas.removeEventListener("webglcontextrestored", back);
+    });
   }
 
   private resize() {
     const width = this.canvas.clientWidth || window.innerWidth;
     const height = this.canvas.clientHeight || window.innerHeight;
-    this.renderer.setPixelRatio(this.pixelRatio);
-    this.renderer.setSize(width, height, false);
-    this.shared.uView.value = this.renderer.domElement.height;
+    this.renderer?.setPixelRatio(this.pixelRatio);
+    this.renderer?.setSize(width, height, false);
+    this.plain?.resize(width * this.pixelRatio, height * this.pixelRatio);
+    this.shared.uView.value = this.canvas.height;
     this.camera.aspect = width / height;
     const portrait = width < 820 && height > width;
     if (portrait !== this.portrait || this.cols === 0) {
@@ -422,12 +575,13 @@ export class Field {
     this.raf = requestAnimationFrame(this.frame);
     const elapsed = (now - this.last) / 1000;
     const dt = Math.min(elapsed, LONGEST);
+    const wait = Math.min(elapsed, LONGEST_WAIT);
     this.last = now;
-    this.time += dt;
+    this.time += wait;
 
     this.choose();
     if (!this.active) return;
-    const moved = this.moveCamera(dt);
+    const moved = this.moveCamera(wait);
     if (this.active.scene.tick?.(this.context())) {
       this.repaint(null);
       this.wake();
@@ -441,9 +595,19 @@ export class Field {
     this.phase += dt * pace;
     if (this.options.reduced ? idle > 0.1 : idle > SETTLE && pace === 0 && !this.waving) return;
 
-    this.simulate(dt);
+    this.simulate(dt, wait);
     this.label();
-    this.renderer.render(this.three, this.camera);
+    // Behind the opening section the surface has faded out, so drawing it would only use up the battery.
+    if (this.active.scene.flat && this.since > 0.8) return;
+    this.draw();
+    // Checked once, in the same frame it was drawn, because the browser clears the picture after that.
+    if (!this.proven && this.active.id === "portrait" && this.since > 2.5 && Math.abs(this.pose.y) < 0.8) {
+      this.proven = true;
+      if (!this.portraitShows()) {
+        this.drawPlainly();
+        this.draw();
+      }
+    }
     this.measure(elapsed);
   };
 
@@ -454,7 +618,7 @@ export class Field {
   private measure(elapsed: number) {
     const { pace } = this;
     // The flight in passes close to the blocks, which costs far more than anything after it.
-    if (pace.fixed || elapsed > 0.1 || (this.from && this.glide === ENTRANCE)) return;
+    if (pace.fixed || elapsed > 0.6 || (this.from && this.glide === ENTRANCE)) return;
     pace.frames++;
     if (pace.frames <= 0) return;
     pace.total += elapsed;
@@ -480,7 +644,7 @@ export class Field {
   private sharpen(ratio: number) {
     this.pixelRatio = ratio;
     this.resize();
-    this.renderer.render(this.three, this.camera);
+    this.draw();
   }
 
   private choose() {
@@ -723,7 +887,7 @@ export class Field {
     return this.portrait && ambient < 2 ? 0 : ambient;
   }
 
-  private simulate(dt: number) {
+  private simulate(dt: number, wait: number) {
     const { cols, rows, base, baseSpeed, target, pending, delay, wave, waveSpeed, drag, quiet, calm, shore } = this;
     const { tint, tintTarget, tintPending, fading, pointer } = this;
     const count = cols * rows;
@@ -731,10 +895,10 @@ export class Field {
 
     // Changes that have been waiting for their turn.
     if (this.transition > 0) {
-      this.transition -= dt;
+      this.transition -= wait;
       for (let i = 0; i < count; i++) {
         if (delay[i] <= 0) continue;
-        delay[i] -= dt;
+        delay[i] -= wait;
         if (delay[i] > 0) continue;
         delay[i] = 0;
         if (!still) waveSpeed[i] += (pending[i] - target[i]) * 0.55 * shore[i] * (1 - quiet[i]);
@@ -749,7 +913,7 @@ export class Field {
         }
       }
       this.waving = !still;
-      const blend = still ? 1 : 1 - Math.exp(-dt * 9);
+      const blend = still ? 1 : 1 - Math.exp(-wait * 9);
       const bytes = this.tintTexture.image.data as Uint8Array;
       for (let i = 0; i < count; i++) {
         if (fading[i] === 0) continue;
@@ -930,6 +1094,20 @@ const to = new Vector3();
 function setDisplay(color: Color, hex: string) {
   const n = parseInt(hex.slice(1), 16);
   color.setRGB(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, "srgb-linear");
+}
+
+/** Asks for WebGL twice: some phones refuse the smoother version but allow the basic one. Null if both fail. */
+function createRenderer(canvas: HTMLCanvasElement): WebGLRenderer | null {
+  const basic: WebGLContextAttributes = { alpha: false, depth: true, stencil: false };
+  for (const extra of [{ antialias: true, powerPreference: "high-performance" as const }, { antialias: false }]) {
+    try {
+      const context = canvas.getContext("webgl2", { ...basic, ...extra });
+      if (context) return new WebGLRenderer({ canvas, context });
+    } catch (error) {
+      console.warn("WebGL couldn’t start.", error);
+    }
+  }
+  return null;
 }
 
 /** A block's top and the three sides the camera can ever see. */

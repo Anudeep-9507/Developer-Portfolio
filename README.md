@@ -40,7 +40,8 @@ the headings and hints that belong to a demo are in its file in `src/components`
   is Skydive in the rest of the page. It is a script, not a live model, and isn't made by OpenAI.
 - `src/components` holds the parts of the page you can press or type in.
 
-The page still works without 3D, without JavaScript, and with reduced motion turned on.
+The page still works without JavaScript and with reduced motion turned on. Where WebGL is missing, broken or taken away,
+`src/field/plain.ts` draws the same blocks on an ordinary canvas, so the pictures and animations still play.
 
 ## Put it online
 

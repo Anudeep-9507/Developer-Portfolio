@@ -130,6 +130,10 @@ a:hover {
   transition: opacity 0.5s;
 }
 
+.surface[hidden] {
+  display: none;
+}
+
 :root[data-surface="on"] .surface {
   opacity: 1;
 }
